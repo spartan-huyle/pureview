@@ -276,39 +276,70 @@ def layer_of(path):
 
 
 class Impact:
-    """Everything a report needs: flows per changed function and the files they pass through."""
+    """Everything a report needs: the flows of each changed function and which entry points they reach."""
 
     def __init__(self, callers, targets):
         self.flows = {fn: flows_to(fn, callers) for fn in targets}
         self.endpoints = defaultdict(set)      # endpoint label -> changed function keys it reaches
         self.other_entries = defaultdict(set)
-        self.changed_files = {fn.path for fn in targets}
-        self.caller_files = set()
         for fn, paths in self.flows.items():
             for p in paths:
                 bucket = self.endpoints if p[0].http else self.other_entries
                 bucket[entry_label(p[0])].add(fn.key)
-                self.caller_files.update(step.path for step in p)
-        self.caller_files -= self.changed_files
 
-    def review_order(self):
-        """Changed files first (repository -> manager -> controller), then files that only call them."""
-        def ordered(paths):
-            return sorted(paths, key=lambda p: (layer_of(p)[0], p))
-        return ([(p, 'changed') for p in ordered(self.changed_files)] +
-                [(p, 'caller') for p in ordered(self.caller_files)])
+    def review_path(self):
+        """The order to review in, shared by every output format.
+
+        Changed functions come first, by layer (repository -> manager -> controller). Each one carries
+        its flows as steps from the changed function's caller up to the entry point. A step is marked
+        `is_new=False` when an earlier flow already listed it; a flow with no new step gets `steps=None`.
+
+        Returns [(changed_fn, endpoint_count, other_count, [(entry_label, steps)])],
+        where steps is [(Function, is_new)] or None.
+        """
+        seen, result = set(), []
+        for fn in sorted(self.flows, key=lambda f: (layer_of(f.path)[0], f.path, f.line_start)):
+            paths = self.flows[fn]
+            endpoint_count = sum(1 for p in paths if p[0].http)
+            seen.add(fn)
+            flows = []
+            for p in paths:
+                callers = list(reversed(p[:-1]))
+                if not callers:
+                    continue
+                if all(step in seen for step in callers):
+                    flows.append((entry_label(p[0]), None))
+                    continue
+                steps = [(step, step not in seen) for step in callers]
+                seen.update(callers)
+                flows.append((entry_label(p[0]), steps))
+            result.append((fn, endpoint_count, len(paths) - endpoint_count, flows))
+        return result
+
+
+def location(fn):
+    """`path:12` or `path:12-20`."""
+    end = f'-{fn.line_end}' if fn.line_end != fn.line_start else ''
+    return f'{fn.path}:{fn.line_start}{end}'
 
 
 def render_text(impact):
-    for fn, paths in impact.flows.items():
-        endpoint_count = sum(1 for p in paths if p[0].http)
-        print(f'\n## {fn.key}  ({fn.path}:{fn.line_start})')
-        print(f'   {endpoint_count} endpoint flow(s), {len(paths) - endpoint_count} other entry flow(s)')
-        for p in paths:
-            print(f'   {entry_label(p[0]):<45} ' + ' -> '.join(f.key for f in p))
-    print('\n## Suggested review order')
-    for i, (path, why) in enumerate(impact.review_order(), 1):
-        print(f'   {i:>2}. [{why}, {layer_of(path)[1]}] {path}')
+    print(f'\n{len(impact.endpoints)} HTTP endpoint(s) and {len(impact.other_entries)} other entry point(s) '
+          f'reach {len(impact.flows)} changed function(s).')
+    print('Review path: changed functions first, then each flow from the change up to its entry point.')
+    for number, (fn, endpoint_count, other_count, flows) in enumerate(impact.review_path(), 1):
+        print(f'\n{number}. {fn.key} (changed): {endpoint_count} endpoint(s), {other_count} other entry point(s)')
+        # Steps are indented two more than the review line; pad so every location starts in one column.
+        width = max([len('review the change')] + [len(step.key) for _, steps in flows for step, _ in steps or ()])
+        print(f'   [ ] {"review the change":<{width + 2}}  {location(fn)}')
+        for label, steps in flows:
+            if steps is None:
+                print(f'\n   {label}: same path as above')
+                continue
+            print(f'\n   {label}')
+            for step, is_new in steps:
+                mark, where = ('[ ]', location(step)) if is_new else (' ↳ ', '(already above)')
+                print(f'     {mark} {step.key:<{width}}  {where}')
 
 
 COMMENT_MARKER = '<!-- flow-trace -->'
@@ -349,31 +380,18 @@ def render_markdown(impact, file_url=None):
     out += ['### Review path', '',
             'Changed functions first (repository → manager → controller). Under each one, every flow is a '
             'checklist from the changed code up to its entry point. A step already listed above is not repeated.', '']
-    seen = set()
-    changed = sorted(impact.flows, key=lambda f: (layer_of(f.path)[0], f.path, f.line_start))
-    for number, fn in enumerate(changed, 1):
-        paths = impact.flows[fn]
-        endpoint_count = sum(1 for p in paths if p[0].http)
-        seen.add(fn)
+    for number, (fn, endpoint_count, other_count, flows) in enumerate(impact.review_path(), 1):
         out.append(f'<details open><summary><b>{number}. <code>{fn.key}</code></b> (changed): '
-                   f'{endpoint_count} endpoint(s), {len(paths) - endpoint_count} other entry point(s)</summary>')
+                   f'{endpoint_count} endpoint(s), {other_count} other entry point(s)</summary>')
         out += ['', f'- [ ] Review the change in {link(fn.path, fn.line_start, fn.line_end)}', '']
-        for p in paths:
-            callers = list(reversed(p[:-1]))         # from the changed function's caller up to the entry point
-            if not callers:
+        for label, steps in flows:
+            if steps is None:
+                out += [f'**`{label}`**: same path as above, nothing new to review.', '']
                 continue
-            if all(step in seen for step in callers):
-                out += [f'**`{entry_label(p[0])}`**: same path as above, nothing new to review.', '']
-                continue
-            out.append(f'**`{entry_label(p[0])}`**')
-            out.append('')
-            for step in callers:
+            out += [f'**`{label}`**', '']
+            for step, is_new in steps:
                 target = f'`{step.key}` in {link(step.path, step.line_start, step.line_end)}'
-                if step in seen:
-                    out.append(f'- ↳ {target} (already above)')
-                else:
-                    out.append(f'- [ ] {target}')
-                    seen.add(step)
+                out.append(f'- [ ] {target}' if is_new else f'- ↳ {target} (already above)')
             out.append('')
         out += ['</details>', '']
 
