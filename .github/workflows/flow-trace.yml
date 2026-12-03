@@ -1,0 +1,50 @@
+# Runs flow_trace.py from the repo root. To use it in another Kotlin repo, copy this file and
+# flow_trace.py there and change the script path below.
+# On every PR it posts one "Flow impact" comment and updates that same comment on each push.
+name: flow-trace
+
+on:
+  pull_request:
+    paths: ['**/*.kt']
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: flow-trace-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  comment:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the diff needs the base branch history
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Trace changed functions
+        run: |
+          python3 flow_trace.py . \
+            --diff "origin/${{ github.base_ref }}" \
+            --format markdown \
+            --file-url "${{ github.server_url }}/${{ github.repository }}/blob/${{ github.event.pull_request.head.sha }}" \
+            > flow-trace-comment.md
+
+      - name: Post or update the PR comment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          # Find this tool's earlier comment by its hidden marker, so each push edits it instead of adding a new one.
+          existing=$(gh api "repos/${{ github.repository }}/issues/$PR/comments" --paginate \
+            --jq '[.[] | select(.body | startswith("<!-- flow-trace -->"))][0].id // empty')
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/${{ github.repository }}/issues/comments/$existing" -F body=@flow-trace-comment.md
+          else
+            gh api -X POST "repos/${{ github.repository }}/issues/$PR/comments" -F body=@flow-trace-comment.md
+          fi
