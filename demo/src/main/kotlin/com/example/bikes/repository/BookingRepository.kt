@@ -20,7 +20,7 @@ interface BookingRepository {
 class DefaultBookingRepository : BookingRepository {
   private val rows = mutableMapOf<UUID, Booking>()
 
-  override fun byId(id: UUID): Booking? = rows[id]
+  override fun byId(id: UUID): Booking? = rows[id]?.takeIf { it.state != BookingState.CANCELLED }
 
   override fun insert(booking: Booking): Booking {
     rows[booking.id] = booking
