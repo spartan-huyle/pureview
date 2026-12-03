@@ -1,6 +1,7 @@
 package com.example.bikes.manager
 
 import com.example.bikes.model.Booking
+import com.example.bikes.model.BookingState
 import com.example.bikes.model.Invoice
 import com.example.bikes.repository.InvoiceRepository
 import java.time.Duration
@@ -15,6 +16,7 @@ class DefaultInvoiceManager(
   private val invoiceRepository: InvoiceRepository
 ) : InvoiceManager {
   override fun chargeLateFee(booking: Booking, at: OffsetDateTime): Invoice? {
+    if (booking.state == BookingState.CANCELLED) return null
     val lateMinutes = Duration.between(booking.dueAt, at).toMinutes()
     if (lateMinutes <= 0) return null
     return invoiceRepository.insert(
