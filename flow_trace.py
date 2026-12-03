@@ -173,12 +173,22 @@ class Index:
         return concrete or found
 
 
-def build_callers(index):
-    """Reverse call graph: callee key -> set of caller Functions."""
+def build_call_graph(index):
+    """Both directions of the call graph.
+
+    callers: callee key -> set of caller Functions (walked upward to find entry points).
+    callees: Function -> {called Function: offset of its first call in the body} (walked downward
+             for the whole picture; the offset keeps children in the order the code calls them).
+    """
     callers = defaultdict(set)
-    fn_by_key = {}
-    for fn in index.functions:
-        fn_by_key.setdefault(fn.key, fn)
+    callees = defaultdict(dict)
+
+    def add(fn, target, offset):
+        if target is fn:
+            return
+        callers[target.key].add(fn)
+        callees[fn][target] = min(offset, callees[fn].get(target, offset))
+
     for fn in index.functions:
         owner = index.types[fn.owner]
         scope = dict(owner.fields)
@@ -187,20 +197,19 @@ def build_callers(index):
                 for k, v in index.types[sup].fields.items():
                     scope.setdefault(k, v)
         scope.update(fn.params)
-        for receiver, method in RECEIVER_CALL.findall(fn.body):
-            type_name = scope.get(receiver)
-            if receiver == 'this':
-                type_name = fn.owner
+        for m in RECEIVER_CALL.finditer(fn.body):
+            receiver, method = m.groups()
+            type_name = fn.owner if receiver == 'this' else scope.get(receiver)
             if not type_name:
                 continue
             for target in index.resolve(type_name, method):
-                if target is not fn:
-                    callers[target.key].add(fn)
-        for method in set(BARE_CALL.findall(fn.body)) - KOTLIN_WORDS:
-            for target in index.resolve(fn.owner, method):
-                if target is not fn:
-                    callers[target.key].add(fn)
-    return callers, fn_by_key
+                add(fn, target, m.start())
+        for m in BARE_CALL.finditer(fn.body):
+            if m.group(1) in KOTLIN_WORDS:
+                continue
+            for target in index.resolve(fn.owner, m.group(1)):
+                add(fn, target, m.start())
+    return callers, callees
 
 
 def flows_to(target, callers):
@@ -278,14 +287,72 @@ def layer_of(path):
 class Impact:
     """Everything a report needs: the flows of each changed function and which entry points they reach."""
 
-    def __init__(self, callers, targets):
+    def __init__(self, callers, callees, targets):
+        self.callees = callees
         self.flows = {fn: flows_to(fn, callers) for fn in targets}
         self.endpoints = defaultdict(set)      # endpoint label -> changed function keys it reaches
         self.other_entries = defaultdict(set)
+        entries = {}
         for fn, paths in self.flows.items():
             for p in paths:
                 bucket = self.endpoints if p[0].http else self.other_entries
                 bucket[entry_label(p[0])].add(fn.key)
+                entries[p[0]] = None
+        self.entries = sorted(entries, key=lambda f: (not f.http, f.http and f.http[1], f.key))
+        # Every function that leads down to a change: the changed ones and all their callers, transitively.
+        self.changed = set(self.flows)
+        self.leads_to_change, todo = set(self.changed), list(self.changed)
+        while todo:
+            for caller in callers.get(todo.pop().key, ()):
+                if caller not in self.leads_to_change:
+                    self.leads_to_change.add(caller)
+                    todo.append(caller)
+
+    WHOLE_PICTURE_MAX_LINES = 60
+
+    def whole_picture(self, entry):
+        """Call tree from `entry` downward, as text lines, shared by every output format.
+
+        ★ changed, ▶ leads to a change (expanded), · other call (not expanded; `+N calls` below it).
+        Children are in the order the code calls them. A function expanded once is not expanded again.
+        """
+        lines, expanded = [], set()
+
+        def children(fn):
+            # Overloads share a key; show each key once, at its first call, preferring one that leads to a change.
+            by_key = {}
+            for kid, offset in sorted(self.callees.get(fn, {}).items(), key=lambda kv: kv[1]):
+                kept = by_key.get(kid.key)
+                if kept is None or (kid in self.leads_to_change and kept[0] not in self.leads_to_change):
+                    by_key[kid.key] = (kid, kept[1] if kept else offset)
+            return sorted(by_key.values(), key=lambda kv: kv[1])
+
+        def walk(fn, prefix, connector):
+            if fn in self.changed:
+                mark, note = '★', '  (changed)'
+            elif fn in self.leads_to_change:
+                mark, note = '▶', ''
+            else:
+                count = len(self.callees.get(fn, ()))
+                mark, note = '·', f'  (+{count} calls)' if count else ''
+            expand = fn in self.leads_to_change and fn not in expanded
+            if fn in self.leads_to_change and fn in expanded:
+                note += '  (expanded above)'
+            lines.append(f'{prefix}{connector}{mark} {fn.key}{note}')
+            if not expand:
+                return
+            expanded.add(fn)
+            kids = children(fn)
+            # The root has no connector, so its children start in its own column.
+            child_prefix = '' if connector == '' else prefix + ('   ' if connector == '└─ ' else '│  ')
+            for i, (kid, _) in enumerate(kids):
+                walk(kid, child_prefix, '└─ ' if i == len(kids) - 1 else '├─ ')
+
+        walk(entry, '', '')
+        if len(lines) > self.WHOLE_PICTURE_MAX_LINES:
+            hidden = len(lines) - self.WHOLE_PICTURE_MAX_LINES
+            lines = lines[:self.WHOLE_PICTURE_MAX_LINES] + [f'… {hidden} more line(s) not shown']
+        return lines
 
     def review_path(self):
         """The order to review in, shared by every output format.
@@ -341,7 +408,14 @@ def render_text(impact):
                 mark, where = ('[ ]', location(step)) if is_new else (' ↳ ', '(already above)')
                 print(f'     {mark} {step.key:<{width}}  {where}')
 
+    print(f'\nWhole picture: call tree of each entry point. {WHOLE_PICTURE_LEGEND}')
+    for entry in impact.entries:
+        print(f'\n   {entry_label(entry)}')
+        for line in impact.whole_picture(entry):
+            print(f'     {line}')
 
+
+WHOLE_PICTURE_LEGEND = '★ changed, ▶ leads to a change, · other call (not expanded)'
 COMMENT_MARKER = '<!-- flow-trace -->'
 COMMENT_LIMIT = 60000          # GitHub rejects comments over 65,536 characters
 
@@ -395,6 +469,13 @@ def render_markdown(impact, file_url=None):
             out.append('')
         out += ['</details>', '']
 
+    out += [f'<details><summary><b>Whole picture</b>: call tree of each entry point ({len(impact.entries)})</summary>',
+            '', 'Everything each entry point calls, in code order, so you can judge whether the change belongs '
+            f'in this layer. {WHOLE_PICTURE_LEGEND}.', '']
+    for entry in impact.entries:
+        out += [f'**`{entry_label(entry)}`**', '', '```text'] + impact.whole_picture(entry) + ['```', '']
+    out += ['</details>', '']
+
     out.append('<sub>flow-trace: static text analysis of Kotlin sources. It can miss calls made through '
                'interceptors/annotations, handler lists, lambdas and local variables.</sub>')
     body = '\n'.join(out)
@@ -414,7 +495,7 @@ def main():
     args = ap.parse_args()
 
     index = Index(args.root)
-    callers, _ = build_callers(index)
+    callers, callees = build_call_graph(index)
     if args.format == 'text':
         print(f'Indexed {len(index.types)} types, {len(index.functions)} functions, '
               f'{sum(1 for f in index.functions if f.http)} HTTP endpoints.')
@@ -437,7 +518,7 @@ def main():
     elif not targets:
         sys.exit('Nothing to trace: pass --target, --diff or --patch')
 
-    impact = Impact(callers, targets)
+    impact = Impact(callers, callees, targets)
     if args.format == 'markdown':
         print(render_markdown(impact, args.file_url))
     else:

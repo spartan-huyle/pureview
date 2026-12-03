@@ -18,6 +18,21 @@ every changed function and posts one PR comment:
 > **`POST /api/bookings/{id}/return`**
 > - [ ] `DefaultReturnManager.returnBike` in `ReturnManager.kt:18-23`
 > - [ ] `BookingController.returnBike` in `BookingController.kt:26`
+- **Whole picture** (collapsed): for each entry point, its call tree downward in code order. Functions
+  that lead to the change are expanded; the calls next to them are shown but not expanded. This is for
+  asking "does this change belong in this layer?", e.g.
+
+```text
+▶ BookingController.returnBike
+└─ ▶ DefaultReturnManager.returnBike
+   ├─ ★ DefaultBookingRepository.byId  (changed)
+   ├─ ★ DefaultInvoiceManager.chargeLateFee  (changed)
+   │  ├─ · DefaultInvoiceRepository.insert
+   │  └─ · DefaultInvoiceManager.lateFeeCents
+   └─ · DefaultBookingRepository.markReturned
+```
+
+★ changed, ▶ leads to a change, · other call (not expanded).
 
 The comment is edited in place on every push, so a PR has only one of them.
 
@@ -49,6 +64,8 @@ Copy `flow_trace.py` and `.github/workflows/flow-trace.yml` into the repo. The w
    and functions nobody calls.
 4. Map the diff's changed lines to functions, then walk callers breadth-first, keeping the shortest
    chain per entry point.
+5. For the whole picture, walk the same graph downward from each entry point, ordering calls by
+   where they appear in the function body.
 
 ## Limits
 
