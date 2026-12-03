@@ -8,15 +8,16 @@ every changed function and posts one PR comment:
 
 - **Endpoints that reach the change**: every HTTP route whose request ends up in changed code.
 - **Other entry points**: scheduled jobs, consumers and listeners.
-- **Suggested review order**: changed files first (repository → manager → controller), then their callers.
-- **Flows per changed function**: the full call chain, e.g.
+- **Review path**: the changed functions in order (repository → manager → controller). Under each one,
+  every flow is a checklist from the changed code up to its entry point, with a link to each function's
+  lines. A step already listed in an earlier flow is not repeated, e.g.
 
-```text
-POST /api/bookings/{id}/return
-  -> BookingController.returnBike
-  -> DefaultReturnManager.returnBike
-  -> DefaultInvoiceManager.chargeLateFee
-```
+> **1. `DefaultInvoiceManager.chargeLateFee`** (changed)
+> - [ ] Review the change in `InvoiceManager.kt:18-25`
+>
+> **`POST /api/bookings/{id}/return`**
+> - [ ] `DefaultReturnManager.returnBike` in `ReturnManager.kt:18-23`
+> - [ ] `BookingController.returnBike` in `BookingController.kt:26`
 
 The comment is edited in place on every push, so a PR has only one of them.
 

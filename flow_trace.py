@@ -316,11 +316,13 @@ COMMENT_LIMIT = 60000          # GitHub rejects comments over 65,536 characters
 
 
 def render_markdown(impact, file_url=None):
-    def link(path, line=None):
+    def link(path, line=None, line_end=None):
+        name = os.path.basename(path)
+        lines = f'L{line}' + (f'-L{line_end}' if line_end and line_end != line else '') if line else ''
+        label = f'{name}:{lines[1:].replace("-L", "-")}' if lines else name
         if not file_url:
-            return f'`{path}`'
-        anchor = f'#L{line}' if line else ''
-        return f'[`{os.path.basename(path)}`]({file_url}/{path}{anchor})'
+            return f'`{label}`'
+        return f'[`{label}`]({file_url}/{path}' + (f'#{lines}' if lines else '') + ')'
 
     out = [COMMENT_MARKER, '## Flow impact', '']
     if not impact.flows:
@@ -344,21 +346,36 @@ def render_markdown(impact, file_url=None):
             out.append(f'- `{label}`')
         out.append('')
 
-    out += ['### Suggested review order', '']
-    for path, why in impact.review_order():
-        out.append(f'- [ ] {link(path)} ({layer_of(path)[1]}, {why})')
-    out.append('')
-
-    out += ['### Flows per changed function', '']
-    for fn, paths in impact.flows.items():
+    out += ['### Review path', '',
+            'Changed functions first (repository → manager → controller). Under each one, every flow is a '
+            'checklist from the changed code up to its entry point. A step already listed above is not repeated.', '']
+    seen = set()
+    changed = sorted(impact.flows, key=lambda f: (layer_of(f.path)[0], f.path, f.line_start))
+    for number, fn in enumerate(changed, 1):
+        paths = impact.flows[fn]
         endpoint_count = sum(1 for p in paths if p[0].http)
-        out.append(f'<details><summary><code>{fn.key}</code>: {endpoint_count} endpoint(s), '
-                   f'{len(paths) - endpoint_count} other</summary>')
-        out += ['', f'Changed at {link(fn.path, fn.line_start)}', '', '```text']
+        seen.add(fn)
+        out.append(f'<details open><summary><b>{number}. <code>{fn.key}</code></b> (changed): '
+                   f'{endpoint_count} endpoint(s), {len(paths) - endpoint_count} other entry point(s)</summary>')
+        out += ['', f'- [ ] Review the change in {link(fn.path, fn.line_start, fn.line_end)}', '']
         for p in paths:
-            out.append(entry_label(p[0]))
-            out += [f'  -> {step.key}' for step in p]
-        out += ['```', '</details>', '']
+            callers = list(reversed(p[:-1]))         # from the changed function's caller up to the entry point
+            if not callers:
+                continue
+            if all(step in seen for step in callers):
+                out += [f'**`{entry_label(p[0])}`**: same path as above, nothing new to review.', '']
+                continue
+            out.append(f'**`{entry_label(p[0])}`**')
+            out.append('')
+            for step in callers:
+                target = f'`{step.key}` in {link(step.path, step.line_start, step.line_end)}'
+                if step in seen:
+                    out.append(f'- ↳ {target} (already above)')
+                else:
+                    out.append(f'- [ ] {target}')
+                    seen.add(step)
+            out.append('')
+        out += ['</details>', '']
 
     out.append('<sub>flow-trace: static text analysis of Kotlin sources. It can miss calls made through '
                'interceptors/annotations, handler lists, lambdas and local variables.</sub>')
