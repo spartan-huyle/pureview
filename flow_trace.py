@@ -173,12 +173,22 @@ class Index:
         return concrete or found
 
 
-def build_callers(index):
-    """Reverse call graph: callee key -> set of caller Functions."""
+def build_call_graph(index):
+    """Both directions of the call graph.
+
+    callers: callee key -> set of caller Functions (walked upward to find entry points).
+    callees: Function -> {called Function: offset of its first call in the body} (walked downward
+             for the whole picture; the offset keeps children in the order the code calls them).
+    """
     callers = defaultdict(set)
-    fn_by_key = {}
-    for fn in index.functions:
-        fn_by_key.setdefault(fn.key, fn)
+    callees = defaultdict(dict)
+
+    def add(fn, target, offset):
+        if target is fn:
+            return
+        callers[target.key].add(fn)
+        callees[fn][target] = min(offset, callees[fn].get(target, offset))
+
     for fn in index.functions:
         owner = index.types[fn.owner]
         scope = dict(owner.fields)
@@ -187,20 +197,19 @@ def build_callers(index):
                 for k, v in index.types[sup].fields.items():
                     scope.setdefault(k, v)
         scope.update(fn.params)
-        for receiver, method in RECEIVER_CALL.findall(fn.body):
-            type_name = scope.get(receiver)
-            if receiver == 'this':
-                type_name = fn.owner
+        for m in RECEIVER_CALL.finditer(fn.body):
+            receiver, method = m.groups()
+            type_name = fn.owner if receiver == 'this' else scope.get(receiver)
             if not type_name:
                 continue
             for target in index.resolve(type_name, method):
-                if target is not fn:
-                    callers[target.key].add(fn)
-        for method in set(BARE_CALL.findall(fn.body)) - KOTLIN_WORDS:
-            for target in index.resolve(fn.owner, method):
-                if target is not fn:
-                    callers[target.key].add(fn)
-    return callers, fn_by_key
+                add(fn, target, m.start())
+        for m in BARE_CALL.finditer(fn.body):
+            if m.group(1) in KOTLIN_WORDS:
+                continue
+            for target in index.resolve(fn.owner, m.group(1)):
+                add(fn, target, m.start())
+    return callers, callees
 
 
 def flows_to(target, callers):
@@ -276,41 +285,137 @@ def layer_of(path):
 
 
 class Impact:
-    """Everything a report needs: flows per changed function and the files they pass through."""
+    """Everything a report needs: the flows of each changed function and which entry points they reach."""
 
-    def __init__(self, callers, targets):
+    def __init__(self, callers, callees, targets):
+        self.callees = callees
         self.flows = {fn: flows_to(fn, callers) for fn in targets}
         self.endpoints = defaultdict(set)      # endpoint label -> changed function keys it reaches
         self.other_entries = defaultdict(set)
-        self.changed_files = {fn.path for fn in targets}
-        self.caller_files = set()
+        entries = {}
         for fn, paths in self.flows.items():
             for p in paths:
                 bucket = self.endpoints if p[0].http else self.other_entries
                 bucket[entry_label(p[0])].add(fn.key)
-                self.caller_files.update(step.path for step in p)
-        self.caller_files -= self.changed_files
+                entries[p[0]] = None
+        self.entries = sorted(entries, key=lambda f: (not f.http, f.http and f.http[1], f.key))
+        # Every function that leads down to a change: the changed ones and all their callers, transitively.
+        self.changed = set(self.flows)
+        self.leads_to_change, todo = set(self.changed), list(self.changed)
+        while todo:
+            for caller in callers.get(todo.pop().key, ()):
+                if caller not in self.leads_to_change:
+                    self.leads_to_change.add(caller)
+                    todo.append(caller)
 
-    def review_order(self):
-        """Changed files first (repository -> manager -> controller), then files that only call them."""
-        def ordered(paths):
-            return sorted(paths, key=lambda p: (layer_of(p)[0], p))
-        return ([(p, 'changed') for p in ordered(self.changed_files)] +
-                [(p, 'caller') for p in ordered(self.caller_files)])
+    WHOLE_PICTURE_MAX_LINES = 60
+
+    def whole_picture(self, entry):
+        """Call tree from `entry` downward, as text lines, shared by every output format.
+
+        ★ changed, ▶ leads to a change (expanded), · other call (not expanded; `+N calls` below it).
+        Children are in the order the code calls them. A function expanded once is not expanded again.
+        """
+        lines, expanded = [], set()
+
+        def children(fn):
+            # Overloads share a key; show each key once, at its first call, preferring one that leads to a change.
+            by_key = {}
+            for kid, offset in sorted(self.callees.get(fn, {}).items(), key=lambda kv: kv[1]):
+                kept = by_key.get(kid.key)
+                if kept is None or (kid in self.leads_to_change and kept[0] not in self.leads_to_change):
+                    by_key[kid.key] = (kid, kept[1] if kept else offset)
+            return sorted(by_key.values(), key=lambda kv: kv[1])
+
+        def walk(fn, prefix, connector):
+            if fn in self.changed:
+                mark, note = '★', '  (changed)'
+            elif fn in self.leads_to_change:
+                mark, note = '▶', ''
+            else:
+                count = len(self.callees.get(fn, ()))
+                mark, note = '·', f'  (+{count} calls)' if count else ''
+            expand = fn in self.leads_to_change and fn not in expanded
+            if fn in self.leads_to_change and fn in expanded:
+                note += '  (expanded above)'
+            lines.append(f'{prefix}{connector}{mark} {fn.key}{note}')
+            if not expand:
+                return
+            expanded.add(fn)
+            kids = children(fn)
+            # The root has no connector, so its children start in its own column.
+            child_prefix = '' if connector == '' else prefix + ('   ' if connector == '└─ ' else '│  ')
+            for i, (kid, _) in enumerate(kids):
+                walk(kid, child_prefix, '└─ ' if i == len(kids) - 1 else '├─ ')
+
+        walk(entry, '', '')
+        if len(lines) > self.WHOLE_PICTURE_MAX_LINES:
+            hidden = len(lines) - self.WHOLE_PICTURE_MAX_LINES
+            lines = lines[:self.WHOLE_PICTURE_MAX_LINES] + [f'… {hidden} more line(s) not shown']
+        return lines
+
+    def review_path(self):
+        """The order to review in, shared by every output format.
+
+        Changed functions come first, by layer (repository -> manager -> controller). Each one carries
+        its flows as steps from the changed function's caller up to the entry point. A step is marked
+        `is_new=False` when an earlier flow already listed it; a flow with no new step gets `steps=None`.
+
+        Returns [(changed_fn, endpoint_count, other_count, [(entry_label, steps)])],
+        where steps is [(Function, is_new)] or None.
+        """
+        seen, result = set(), []
+        for fn in sorted(self.flows, key=lambda f: (layer_of(f.path)[0], f.path, f.line_start)):
+            paths = self.flows[fn]
+            endpoint_count = sum(1 for p in paths if p[0].http)
+            seen.add(fn)
+            flows = []
+            for p in paths:
+                callers = list(reversed(p[:-1]))
+                if not callers:
+                    continue
+                if all(step in seen for step in callers):
+                    flows.append((entry_label(p[0]), None))
+                    continue
+                steps = [(step, step not in seen) for step in callers]
+                seen.update(callers)
+                flows.append((entry_label(p[0]), steps))
+            result.append((fn, endpoint_count, len(paths) - endpoint_count, flows))
+        return result
+
+
+def location(fn):
+    """`path:12` or `path:12-20`."""
+    end = f'-{fn.line_end}' if fn.line_end != fn.line_start else ''
+    return f'{fn.path}:{fn.line_start}{end}'
 
 
 def render_text(impact):
-    for fn, paths in impact.flows.items():
-        endpoint_count = sum(1 for p in paths if p[0].http)
-        print(f'\n## {fn.key}  ({fn.path}:{fn.line_start})')
-        print(f'   {endpoint_count} endpoint flow(s), {len(paths) - endpoint_count} other entry flow(s)')
-        for p in paths:
-            print(f'   {entry_label(p[0]):<45} ' + ' -> '.join(f.key for f in p))
-    print('\n## Suggested review order')
-    for i, (path, why) in enumerate(impact.review_order(), 1):
-        print(f'   {i:>2}. [{why}, {layer_of(path)[1]}] {path}')
+    print(f'\n{len(impact.endpoints)} HTTP endpoint(s) and {len(impact.other_entries)} other entry point(s) '
+          f'reach {len(impact.flows)} changed function(s).')
+    print('Review path: changed functions first, then each flow from the change up to its entry point.')
+    for number, (fn, endpoint_count, other_count, flows) in enumerate(impact.review_path(), 1):
+        print(f'\n{number}. {fn.key} (changed): {endpoint_count} endpoint(s), {other_count} other entry point(s)')
+        # Steps are indented two more than the review line; pad so every location starts in one column.
+        width = max([len('review the change')] + [len(step.key) for _, steps in flows for step, _ in steps or ()])
+        print(f'   [ ] {"review the change":<{width + 2}}  {location(fn)}')
+        for label, steps in flows:
+            if steps is None:
+                print(f'\n   {label}: same path as above')
+                continue
+            print(f'\n   {label}')
+            for step, is_new in steps:
+                mark, where = ('[ ]', location(step)) if is_new else (' ↳ ', '(already above)')
+                print(f'     {mark} {step.key:<{width}}  {where}')
+
+    print(f'\nWhole picture: call tree of each entry point. {WHOLE_PICTURE_LEGEND}')
+    for entry in impact.entries:
+        print(f'\n   {entry_label(entry)}')
+        for line in impact.whole_picture(entry):
+            print(f'     {line}')
 
 
+WHOLE_PICTURE_LEGEND = '★ changed, ▶ leads to a change, · other call (not expanded)'
 COMMENT_MARKER = '<!-- flow-trace -->'
 COMMENT_LIMIT = 60000          # GitHub rejects comments over 65,536 characters
 
@@ -349,33 +454,27 @@ def render_markdown(impact, file_url=None):
     out += ['### Review path', '',
             'Changed functions first (repository → manager → controller). Under each one, every flow is a '
             'checklist from the changed code up to its entry point. A step already listed above is not repeated.', '']
-    seen = set()
-    changed = sorted(impact.flows, key=lambda f: (layer_of(f.path)[0], f.path, f.line_start))
-    for number, fn in enumerate(changed, 1):
-        paths = impact.flows[fn]
-        endpoint_count = sum(1 for p in paths if p[0].http)
-        seen.add(fn)
+    for number, (fn, endpoint_count, other_count, flows) in enumerate(impact.review_path(), 1):
         out.append(f'<details open><summary><b>{number}. <code>{fn.key}</code></b> (changed): '
-                   f'{endpoint_count} endpoint(s), {len(paths) - endpoint_count} other entry point(s)</summary>')
+                   f'{endpoint_count} endpoint(s), {other_count} other entry point(s)</summary>')
         out += ['', f'- [ ] Review the change in {link(fn.path, fn.line_start, fn.line_end)}', '']
-        for p in paths:
-            callers = list(reversed(p[:-1]))         # from the changed function's caller up to the entry point
-            if not callers:
+        for label, steps in flows:
+            if steps is None:
+                out += [f'**`{label}`**: same path as above, nothing new to review.', '']
                 continue
-            if all(step in seen for step in callers):
-                out += [f'**`{entry_label(p[0])}`**: same path as above, nothing new to review.', '']
-                continue
-            out.append(f'**`{entry_label(p[0])}`**')
-            out.append('')
-            for step in callers:
+            out += [f'**`{label}`**', '']
+            for step, is_new in steps:
                 target = f'`{step.key}` in {link(step.path, step.line_start, step.line_end)}'
-                if step in seen:
-                    out.append(f'- ↳ {target} (already above)')
-                else:
-                    out.append(f'- [ ] {target}')
-                    seen.add(step)
+                out.append(f'- [ ] {target}' if is_new else f'- ↳ {target} (already above)')
             out.append('')
         out += ['</details>', '']
+
+    out += [f'<details><summary><b>Whole picture</b>: call tree of each entry point ({len(impact.entries)})</summary>',
+            '', 'Everything each entry point calls, in code order, so you can judge whether the change belongs '
+            f'in this layer. {WHOLE_PICTURE_LEGEND}.', '']
+    for entry in impact.entries:
+        out += [f'**`{entry_label(entry)}`**', '', '```text'] + impact.whole_picture(entry) + ['```', '']
+    out += ['</details>', '']
 
     out.append('<sub>flow-trace: static text analysis of Kotlin sources. It can miss calls made through '
                'interceptors/annotations, handler lists, lambdas and local variables.</sub>')
@@ -396,7 +495,7 @@ def main():
     args = ap.parse_args()
 
     index = Index(args.root)
-    callers, _ = build_callers(index)
+    callers, callees = build_call_graph(index)
     if args.format == 'text':
         print(f'Indexed {len(index.types)} types, {len(index.functions)} functions, '
               f'{sum(1 for f in index.functions if f.http)} HTTP endpoints.')
@@ -419,7 +518,7 @@ def main():
     elif not targets:
         sys.exit('Nothing to trace: pass --target, --diff or --patch')
 
-    impact = Impact(callers, targets)
+    impact = Impact(callers, callees, targets)
     if args.format == 'markdown':
         print(render_markdown(impact, args.file_url))
     else:
