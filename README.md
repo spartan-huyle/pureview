@@ -8,29 +8,19 @@ every changed function and posts one PR comment:
 
 - **Endpoints that reach the change**: every HTTP route whose request ends up in changed code.
 - **Other entry points**: scheduled jobs, consumers and listeners.
-- **Review path**: the changed functions in order (repository → manager → controller). Under each one,
-  every flow is a checklist from the changed code up to its entry point, with a link to each function's
-  lines. A step already listed in an earlier flow is not repeated, e.g.
+- **Review path**: for each entry point, its call tree downward in code order, as a checklist.
+  Functions that lead to the change are expanded and get a checkbox with a link to their lines; the
+  calls next to them are shown but not expanded, so you can ask "does this change belong in this
+  layer?". A function checked in an earlier tree is marked `(already above)` instead of a new box, e.g.
 
-> **1. `DefaultInvoiceManager.chargeLateFee`** (changed)
-> - [ ] Review the change in `InvoiceManager.kt:18-25`
->
 > **`POST /api/bookings/{id}/return`**
-> - [ ] `DefaultReturnManager.returnBike` in `ReturnManager.kt:18-23`
-> - [ ] `BookingController.returnBike` in `BookingController.kt:26`
-- **Whole picture** (collapsed): for each entry point, its call tree downward in code order. Functions
-  that lead to the change are expanded; the calls next to them are shown but not expanded. This is for
-  asking "does this change belong in this layer?", e.g.
-
-```text
-▶ BookingController.returnBike
-└─ ▶ DefaultReturnManager.returnBike
-   ├─ ★ DefaultBookingRepository.byId  (changed)
-   ├─ ★ DefaultInvoiceManager.chargeLateFee  (changed)
-   │  ├─ · DefaultInvoiceRepository.insert
-   │  └─ · DefaultInvoiceManager.lateFeeCents
-   └─ · DefaultBookingRepository.markReturned
-```
+> - [ ] ▶ `BookingController.returnBike` in `BookingController.kt:26`
+>   - [ ] ▶ `DefaultReturnManager.returnBike` in `ReturnManager.kt:18-23`
+>     - [ ] ★ `DefaultBookingRepository.byId` in `BookingRepository.kt:23` (changed)
+>     - [ ] ★ `DefaultInvoiceManager.chargeLateFee` in `InvoiceManager.kt:17-23` (changed)
+>       - · `DefaultInvoiceRepository.insert`
+>       - · `DefaultInvoiceManager.lateFeeCents`
+>     - · `DefaultBookingRepository.markReturned`
 
 ★ changed, ▶ leads to a change, · other call (not expanded).
 
@@ -64,7 +54,7 @@ Copy `flow_trace.py` and `.github/workflows/flow-trace.yml` into the repo. The w
    and functions nobody calls.
 4. Map the diff's changed lines to functions, then walk callers breadth-first, keeping the shortest
    chain per entry point.
-5. For the whole picture, walk the same graph downward from each entry point, ordering calls by
+5. For the review path, walk the same graph downward from each entry point, ordering calls by
    where they appear in the function body.
 
 ## Limits

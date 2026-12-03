@@ -276,12 +276,12 @@ def changed_functions(index, changed):
     return hits
 
 
-def layer_of(path):
-    if '/controller/' in path:
-        return 3, 'controller'
-    if 'repository' in path.lower():
-        return 1, 'repository'
-    return 2, 'manager/service'
+class TreeLine:
+    """One line of a review tree. `fn` is None for the line that says some lines were cut."""
+
+    def __init__(self, depth, prefix, fn, mark, note, to_review=False):
+        self.depth, self.prefix, self.fn, self.mark, self.note = depth, prefix, fn, mark, note
+        self.to_review = to_review
 
 
 class Impact:
@@ -308,14 +308,28 @@ class Impact:
                     self.leads_to_change.add(caller)
                     todo.append(caller)
 
-    WHOLE_PICTURE_MAX_LINES = 60
+    TREE_MAX_LINES = 60
 
-    def whole_picture(self, entry):
-        """Call tree from `entry` downward, as text lines, shared by every output format.
+    def review_trees(self):
+        """One call tree per entry point, shared by every output format: [(entry, [TreeLine])].
 
         ★ changed, ▶ leads to a change (expanded), · other call (not expanded; `+N calls` below it).
-        Children are in the order the code calls them. A function expanded once is not expanded again.
+        Children are in the order the code calls them. A ★ or ▶ function is to review (gets a checkbox)
+        the first time any tree shows it; later trees still expand it but mark it `(already above)`.
         """
+        reviewed, trees = set(), []
+        for entry in self.entries:
+            lines = self._tree(entry, reviewed)
+            if len(lines) > self.TREE_MAX_LINES:
+                hidden = len(lines) - self.TREE_MAX_LINES
+                lines = lines[:self.TREE_MAX_LINES] + [TreeLine(0, '', None, '…', f'{hidden} more line(s) not shown')]
+            for line in lines:
+                if line.to_review:
+                    reviewed.add(line.fn)
+            trees.append((entry, lines))
+        return trees
+
+    def _tree(self, entry, reviewed):
         lines, expanded = [], set()
 
         def children(fn):
@@ -327,61 +341,34 @@ class Impact:
                     by_key[kid.key] = (kid, kept[1] if kept else offset)
             return sorted(by_key.values(), key=lambda kv: kv[1])
 
-        def walk(fn, prefix, connector):
+        def walk(fn, depth, prefix, connector):
+            to_review = False
             if fn in self.changed:
-                mark, note = '★', '  (changed)'
+                mark, note = '★', '(changed)'
             elif fn in self.leads_to_change:
                 mark, note = '▶', ''
             else:
                 count = len(self.callees.get(fn, ()))
-                mark, note = '·', f'  (+{count} calls)' if count else ''
-            expand = fn in self.leads_to_change and fn not in expanded
-            if fn in self.leads_to_change and fn in expanded:
-                note += '  (expanded above)'
-            lines.append(f'{prefix}{connector}{mark} {fn.key}{note}')
-            if not expand:
+                mark, note = '·', f'(+{count} calls)' if count else ''
+            if fn in self.leads_to_change:
+                if fn in expanded:
+                    note = f'{note} (expanded above)'.strip()
+                elif fn in reviewed:
+                    note = f'{note} (already above)'.strip()
+                else:
+                    to_review = True
+            lines.append(TreeLine(depth, prefix + connector, fn, mark, note, to_review))
+            if fn not in self.leads_to_change or fn in expanded:
                 return
             expanded.add(fn)
             kids = children(fn)
             # The root has no connector, so its children start in its own column.
             child_prefix = '' if connector == '' else prefix + ('   ' if connector == '└─ ' else '│  ')
             for i, (kid, _) in enumerate(kids):
-                walk(kid, child_prefix, '└─ ' if i == len(kids) - 1 else '├─ ')
+                walk(kid, depth + 1, child_prefix, '└─ ' if i == len(kids) - 1 else '├─ ')
 
-        walk(entry, '', '')
-        if len(lines) > self.WHOLE_PICTURE_MAX_LINES:
-            hidden = len(lines) - self.WHOLE_PICTURE_MAX_LINES
-            lines = lines[:self.WHOLE_PICTURE_MAX_LINES] + [f'… {hidden} more line(s) not shown']
+        walk(entry, 0, '', '')
         return lines
-
-    def review_path(self):
-        """The order to review in, shared by every output format.
-
-        Changed functions come first, by layer (repository -> manager -> controller). Each one carries
-        its flows as steps from the changed function's caller up to the entry point. A step is marked
-        `is_new=False` when an earlier flow already listed it; a flow with no new step gets `steps=None`.
-
-        Returns [(changed_fn, endpoint_count, other_count, [(entry_label, steps)])],
-        where steps is [(Function, is_new)] or None.
-        """
-        seen, result = set(), []
-        for fn in sorted(self.flows, key=lambda f: (layer_of(f.path)[0], f.path, f.line_start)):
-            paths = self.flows[fn]
-            endpoint_count = sum(1 for p in paths if p[0].http)
-            seen.add(fn)
-            flows = []
-            for p in paths:
-                callers = list(reversed(p[:-1]))
-                if not callers:
-                    continue
-                if all(step in seen for step in callers):
-                    flows.append((entry_label(p[0]), None))
-                    continue
-                steps = [(step, step not in seen) for step in callers]
-                seen.update(callers)
-                flows.append((entry_label(p[0]), steps))
-            result.append((fn, endpoint_count, len(paths) - endpoint_count, flows))
-        return result
 
 
 def location(fn):
@@ -390,32 +377,24 @@ def location(fn):
     return f'{fn.path}:{fn.line_start}{end}'
 
 
+TREE_LEGEND = ('[ ] to review, ★ changed, ▶ leads to a change, · other call (not expanded). '
+               'A function already checked in an earlier tree is marked (already above)')
+
+
 def render_text(impact):
     print(f'\n{len(impact.endpoints)} HTTP endpoint(s) and {len(impact.other_entries)} other entry point(s) '
           f'reach {len(impact.flows)} changed function(s).')
-    print('Review path: changed functions first, then each flow from the change up to its entry point.')
-    for number, (fn, endpoint_count, other_count, flows) in enumerate(impact.review_path(), 1):
-        print(f'\n{number}. {fn.key} (changed): {endpoint_count} endpoint(s), {other_count} other entry point(s)')
-        # Steps are indented two more than the review line; pad so every location starts in one column.
-        width = max([len('review the change')] + [len(step.key) for _, steps in flows for step, _ in steps or ()])
-        print(f'   [ ] {"review the change":<{width + 2}}  {location(fn)}')
-        for label, steps in flows:
-            if steps is None:
-                print(f'\n   {label}: same path as above')
-                continue
-            print(f'\n   {label}')
-            for step, is_new in steps:
-                mark, where = ('[ ]', location(step)) if is_new else (' ↳ ', '(already above)')
-                print(f'     {mark} {step.key:<{width}}  {where}')
-
-    print(f'\nWhole picture: call tree of each entry point. {WHOLE_PICTURE_LEGEND}')
-    for entry in impact.entries:
+    print(f'Review path: call tree of each entry point, in code order.\n{TREE_LEGEND}.')
+    for entry, lines in impact.review_trees():
         print(f'\n   {entry_label(entry)}')
-        for line in impact.whole_picture(entry):
-            print(f'     {line}')
+        # Pad so every location starts in one column.
+        texts = [f'{line.prefix}{"[ ] " if line.to_review else ""}{line.mark} '
+                 + '  '.join(part for part in (line.fn and line.fn.key, line.note) if part) for line in lines]
+        width = max((len(text) for text, line in zip(texts, lines) if line.to_review), default=0)
+        for text, line in zip(texts, lines):
+            print(f'     {text:<{width}}  {location(line.fn)}' if line.to_review else f'     {text}')
 
 
-WHOLE_PICTURE_LEGEND = '★ changed, ▶ leads to a change, · other call (not expanded)'
 COMMENT_MARKER = '<!-- flow-trace -->'
 COMMENT_LIMIT = 60000          # GitHub rejects comments over 65,536 characters
 
@@ -452,29 +431,23 @@ def render_markdown(impact, file_url=None):
         out.append('')
 
     out += ['### Review path', '',
-            'Changed functions first (repository → manager → controller). Under each one, every flow is a '
-            'checklist from the changed code up to its entry point. A step already listed above is not repeated.', '']
-    for number, (fn, endpoint_count, other_count, flows) in enumerate(impact.review_path(), 1):
-        out.append(f'<details open><summary><b>{number}. <code>{fn.key}</code></b> (changed): '
-                   f'{endpoint_count} endpoint(s), {other_count} other entry point(s)</summary>')
-        out += ['', f'- [ ] Review the change in {link(fn.path, fn.line_start, fn.line_end)}', '']
-        for label, steps in flows:
-            if steps is None:
-                out += [f'**`{label}`**: same path as above, nothing new to review.', '']
-                continue
-            out += [f'**`{label}`**', '']
-            for step, is_new in steps:
-                target = f'`{step.key}` in {link(step.path, step.line_start, step.line_end)}'
-                out.append(f'- [ ] {target}' if is_new else f'- ↳ {target} (already above)')
-            out.append('')
-        out += ['</details>', '']
-
-    out += [f'<details><summary><b>Whole picture</b>: call tree of each entry point ({len(impact.entries)})</summary>',
-            '', 'Everything each entry point calls, in code order, so you can judge whether the change belongs '
-            f'in this layer. {WHOLE_PICTURE_LEGEND}.', '']
-    for entry in impact.entries:
-        out += [f'**`{entry_label(entry)}`**', '', '```text'] + impact.whole_picture(entry) + ['```', '']
-    out += ['</details>', '']
+            'Everything each entry point calls, in code order, so you can judge whether the change belongs '
+            f'in this layer. Check a box once you have reviewed that function. {TREE_LEGEND}.', '']
+    for number, (entry, lines) in enumerate(impact.review_trees(), 1):
+        to_review = sum(1 for line in lines if line.to_review)
+        out += [f'<details{" open" if number == 1 else ""}><summary><b><code>{entry_label(entry)}</code></b>: '
+                f'{to_review} function(s) to review</summary>', '']
+        for line in lines:
+            indent = '  ' * line.depth
+            note = f' {line.note}' if line.note else ''
+            if line.fn is None:
+                out.append(f'{indent}- {line.mark} {line.note}')
+            elif line.to_review:
+                out.append(f'{indent}- [ ] {line.mark} `{line.fn.key}` in '
+                           f'{link(line.fn.path, line.fn.line_start, line.fn.line_end)}{note}')
+            else:
+                out.append(f'{indent}- {line.mark} `{line.fn.key}`{note}')
+        out += ['', '</details>', '']
 
     out.append('<sub>flow-trace: static text analysis of Kotlin sources. It can miss calls made through '
                'interceptors/annotations, handler lists, lambdas and local variables.</sub>')
